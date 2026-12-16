@@ -139,14 +139,22 @@ def criar_app(caminho_banco: str | None = None, segredo: str | None = None) -> F
         mes: str | None = None,
         busca: str | None = None,
         contaId: int | None = None,
+        de: str | None = None,
+        ate: str | None = None,
         limite: int = Query(default=50, ge=1, le=200),
         deslocamento: int = Query(default=0, ge=0),
         _: str = Depends(usuario_atual),
     ) -> dict:
-        return db.listar_transacoes(
-            caminho, tipo=tipo, categoria=categoria, mes=mes, busca=busca,
-            conta_id=contaId, limite=limite, deslocamento=deslocamento,
-        )
+        # de/ate (AAAA-MM-DD, inclusivos) são validados em db.listar_transacoes:
+        # formato inválido ou de > ate -> 422 em pt-BR.
+        try:
+            return db.listar_transacoes(
+                caminho, tipo=tipo, categoria=categoria, mes=mes, busca=busca,
+                conta_id=contaId, limite=limite, deslocamento=deslocamento,
+                de=de, ate=ate,
+            )
+        except db.ErroRegra as erro:
+            raise tratar_erro(erro) from erro
 
     @app.post("/transacoes", status_code=201)
     def criar_transacao(corpo: TransacaoCreate, _: str = Depends(usuario_atual)) -> dict:
@@ -214,7 +222,12 @@ def criar_app(caminho_banco: str | None = None, segredo: str | None = None) -> F
 
     @app.get("/resumo")
     def obter_resumo(mes: str | None = None, _: str = Depends(usuario_atual)) -> dict:
-        return db.resumo(caminho, mes)
+        # mes inválido (fora de AAAA-MM) -> 422 em pt-BR; a resposta sempre
+        # inclui `comparacao` com o mês anterior (ver db.resumo).
+        try:
+            return db.resumo(caminho, mes)
+        except db.ErroRegra as erro:
+            raise tratar_erro(erro) from erro
 
     return app
 

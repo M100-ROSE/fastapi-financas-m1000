@@ -3,6 +3,7 @@
 Erros de negócio levantam `ErroRegra` com o status HTTP correspondente.
 """
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -13,6 +14,46 @@ class ErroRegra(Exception):
         super().__init__(mensagem)
         self.mensagem = mensagem
         self.status = status
+
+
+# Formatos aceitos nos parâmetros de consulta (de/ate do filtro e mes do resumo).
+_FORMATO_DATA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_FORMATO_MES = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _validar_data(valor: str, campo: str) -> str:
+    """Valida uma data estrita AAAA-MM-DD; levanta ErroRegra 422 em pt-BR."""
+    if not _FORMATO_DATA.match(valor or ""):
+        raise ErroRegra(
+            f"O parâmetro '{campo}' deve estar no formato AAAA-MM-DD (ex.: 2026-01-15).",
+            422,
+        )
+    try:
+        date.fromisoformat(valor)
+    except ValueError:
+        raise ErroRegra(
+            f"O parâmetro '{campo}' deve ser uma data válida no formato AAAA-MM-DD (ex.: 2026-01-15).",
+            422,
+        ) from None
+    return valor
+
+
+def _validar_mes(valor: str, campo: str = "mes") -> str:
+    """Valida um mês estrito AAAA-MM (01–12); levanta ErroRegra 422 em pt-BR."""
+    if not _FORMATO_MES.match(valor or ""):
+        raise ErroRegra(
+            f"O parâmetro '{campo}' deve estar no formato AAAA-MM (ex.: 2026-01).",
+            422,
+        )
+    return valor
+
+
+def _mes_anterior(mes_atual: str) -> str:
+    _validar_mes(mes_atual)
+    ano, mes = (int(parte) for parte in mes_atual.split("-"))
+    if mes == 1:
+        return f"{ano - 1:04d}-12"
+    return f"{ano:04d}-{mes - 1:02d}"
 
 
 @contextmanager
@@ -55,8 +96,35 @@ def criar_banco(caminho: str) -> None:
                 nome TEXT NOT NULL,
                 valor_objetivo_centavos INTEGER NOT NULL,
                 valor_atual_centavos INTEGER NOT NULL DEFAULT 0,
-                prazo TEXT
+                prazo TEXT,
+                status TEXT NOT NULL DEFAULT 'ativa'
             );
+            """
+        )
+        # Migração simples (mecanismo do projeto: sqlite3, sem SQLAlchemy/Alembic):
+        # bancos antigos foram criados sem a coluna `status` em metas. Em vez de
+        # recriar a tabela, adiciona a coluna com DEFAULT 'ativa' e faz backfill:
+        # metas que já atingiram o objetivo passam a 'concluida'.
+        colunas_metas = [
+            linha["name"] for linha in conn.execute("PRAGMA table_info(metas)").fetchall()
+        ]
+        if "status" not in colunas_metas:
+            conn.execute(
+                "ALTER TABLE metas ADD COLUMN status TEXT NOT NULL DEFAULT 'ativa'"
+            )
+        conn.execute(
+            """
+            UPDATE metas SET status = 'concluida'
+             WHERE valor_objetivo_centavos > 0
+               AND valor_atual_centavos >= valor_objetivo_centavos
+               AND status != 'concluida'
+            """
+        )
+        conn.execute(
+            """
+            UPDATE metas SET status = 'ativa'
+             WHERE status = 'concluida'
+               AND valor_atual_centavos < valor_objetivo_centavos
             """
         )
         total = conn.execute("SELECT COUNT(*) AS n FROM usuarios").fetchone()["n"]
@@ -222,7 +290,17 @@ def listar_transacoes(
     conta_id: int | None = None,
     limite: int = 50,
     deslocamento: int = 0,
+    de: str | None = None,
+    ate: str | None = None,
 ) -> dict:
+    # Filtro por período (inclusivo): ?de=AAAA-MM-DD&ate=AAAA-MM-DD.
+    # Cada parâmetro é opcional; juntos, exige de <= ate. Datas inválidas -> 422.
+    if de is not None:
+        _validar_data(de, "de")
+    if ate is not None:
+        _validar_data(ate, "ate")
+    if de is not None and ate is not None and de > ate:
+        raise ErroRegra("O parâmetro 'de' deve ser menor ou igual a 'ate'.", 422)
     condicoes: list[str] = []
     params: list = []
     if tipo in ("entrada", "saida"):
@@ -240,6 +318,12 @@ def listar_transacoes(
     if conta_id is not None:
         condicoes.append("conta_id = ?")
         params.append(conta_id)
+    if de is not None:
+        condicoes.append("data >= ?")
+        params.append(de)
+    if ate is not None:
+        condicoes.append("data <= ?")
+        params.append(ate)
     where = f"WHERE {' AND '.join(condicoes)}" if condicoes else ""
     lim = min(200, max(1, limite))
     des = max(0, deslocamento)
@@ -297,14 +381,29 @@ def remover_transacao(caminho: str, transacao_id: int) -> bool:
 def _meta_para_dict(linha: sqlite3.Row) -> dict:
     objetivo = linha["valor_objetivo_centavos"]
     atual = linha["valor_atual_centavos"]
+    # Percentual calculado: sempre entre 0 e 100, com 1 casa decimal.
+    # Aportes acima do objetivo mantêm 100.0 (não passa de 100.0).
+    percentual_bruto = (atual / objetivo * 100) if objetivo else 0.0
+    percentual = round(min(100.0, max(0.0, percentual_bruto)), 1)
+    # `status` é persistido (migração em criar_banco); a derivação abaixo cobre
+    # linhas lidas de um banco ainda sem a coluna. Atingir/exceder o objetivo
+    # sempre resulta em "concluida".
+    status = None
+    if "status" in linha.keys():
+        status = linha["status"]
+    if objetivo and atual >= objetivo:
+        status = "concluida"
+    elif status not in ("ativa", "concluida"):
+        status = "ativa"
     return {
         "id": linha["id"],
         "nome": linha["nome"],
         "valorObjetivoCentavos": objetivo,
         "valorAtualCentavos": atual,
         "prazo": linha["prazo"],
-        "percentual": round(atual / objetivo * 1000) / 10 if objetivo else 0,
-        "concluida": atual >= objetivo,
+        "percentual": percentual,
+        "status": status,
+        "concluida": status == "concluida",
     }
 
 
@@ -318,7 +417,7 @@ def criar_meta(caminho: str, nome: str, valor_objetivo_centavos: int, prazo: str
         raise ErroRegra("O objetivo da meta deve ser maior que zero (centavos).")
     with conectar(caminho) as conn:
         cursor = conn.execute(
-            "INSERT INTO metas (nome, valor_objetivo_centavos, prazo) VALUES (?, ?, ?)",
+            "INSERT INTO metas (nome, valor_objetivo_centavos, prazo, status) VALUES (?, ?, ?, 'ativa')",
             (nome.strip(), valor_objetivo_centavos, prazo),
         )
         meta_id = cursor.lastrowid
@@ -328,15 +427,23 @@ def criar_meta(caminho: str, nome: str, valor_objetivo_centavos: int, prazo: str
 
 
 def aportar_meta(caminho: str, meta_id: int, valor_centavos: int) -> dict | None:
-    if valor_centavos <= 0:
-        raise ErroRegra("O aporte deve ser maior que zero (centavos).")
+    """Soma `valor_centavos` ao atual da meta; conclui ao atingir/exceder o objetivo.
+
+    Retorna None se a meta não existe (a rota traduz para 404); valor <= 0 levanta
+    ErroRegra (a rota/Pydantic traduzem para 422).
+    """
+    if not isinstance(valor_centavos, int) or isinstance(valor_centavos, bool) or valor_centavos <= 0:
+        raise ErroRegra("O aporte deve ser maior que zero (centavos).", 422)
     with conectar(caminho) as conn:
         linha = conn.execute("SELECT * FROM metas WHERE id = ?", (meta_id,)).fetchone()
         if not linha:
             return None
+        novo_atual = linha["valor_atual_centavos"] + valor_centavos
+        objetivo = linha["valor_objetivo_centavos"]
+        novo_status = "concluida" if objetivo and novo_atual >= objetivo else "ativa"
         conn.execute(
-            "UPDATE metas SET valor_atual_centavos = valor_atual_centavos + ? WHERE id = ?",
-            (valor_centavos, meta_id),
+            "UPDATE metas SET valor_atual_centavos = ?, status = ? WHERE id = ?",
+            (novo_atual, novo_status, meta_id),
         )
         linha = conn.execute("SELECT * FROM metas WHERE id = ?", (meta_id,)).fetchone()
     return _meta_para_dict(linha)
@@ -360,7 +467,17 @@ def _meses_recentes(quantidade: int = 6) -> list[str]:
 
 
 def resumo(caminho: str, mes: str | None = None) -> dict:
+    """Resumo do mês + comparação com o mês anterior (`comparacao`).
+
+    `comparacao.variacaoCentavos` = saldo do mês - saldo do mês anterior.
+    `comparacao.variacaoPercentual` = round(variacao / abs(saldoAnterior) * 100, 1)
+    (o módulo evita sinal invertido quando o mês anterior fechou negativo:
+    sair de -10000 para -5000 é melhora de +50.0%). Quando o saldo do mês
+    anterior é 0, a divisão é indefinida e `variacaoPercentual` é null.
+    """
     mes_atual = mes or date.today().strftime("%Y-%m")
+    _validar_mes(mes_atual)
+    mes_anterior = _mes_anterior(mes_atual)
     with conectar(caminho) as conn:
         todas = conn.execute("SELECT * FROM transacoes").fetchall()
         contas = conn.execute("SELECT * FROM contas").fetchall()
@@ -393,15 +510,27 @@ def resumo(caminho: str, mes: str | None = None) -> dict:
             {"mes": chave, "entradasCentavos": entradas, "saidasCentavos": saidas, "saldoCentavos": entradas - saidas}
         )
     entradas, saidas = somar(do_mes, "entrada"), somar(do_mes, "saida")
+    saldo_atual = entradas - saidas
+    do_mes_anterior = [l for l in todas if l["data"][:7] == mes_anterior]
+    saldo_anterior = somar(do_mes_anterior, "entrada") - somar(do_mes_anterior, "saida")
+    variacao_centavos = saldo_atual - saldo_anterior
+    variacao_percentual = (
+        round(variacao_centavos / abs(saldo_anterior) * 100, 1) if saldo_anterior != 0 else None
+    )
     return {
         "mes": mes_atual,
         "saldoContasCentavos": saldo_contas,
         "entradasCentavos": entradas,
         "saidasCentavos": saidas,
-        "saldoCentavos": entradas - saidas,
+        "saldoCentavos": saldo_atual,
         "totalTransacoes": len(do_mes),
         "porCategoria": por_categoria,
         "porMes": por_mes,
+        "comparacao": {
+            "mesAnterior": mes_anterior,
+            "variacaoCentavos": variacao_centavos,
+            "variacaoPercentual": variacao_percentual,
+        },
     }
 
 
